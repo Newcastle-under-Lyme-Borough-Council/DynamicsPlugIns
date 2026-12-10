@@ -39,7 +39,7 @@ namespace SS.MSDYN.LGIntelliware.Plugins
         };
 
         // Known service configuration lookups. Every one found on the form table is a candidate;
-        // the first one that has a value on the record is used (list order only breaks ties).
+        // the one changed in this save is used first, then the first one that has a value on the record.
         private static readonly string[] ServiceConfigColumnOverrides =
         {
             "nulbc_serviceconfiguration",
@@ -77,12 +77,12 @@ namespace SS.MSDYN.LGIntelliware.Plugins
         // Form column -> differently named case column.
         private static readonly KeyValuePair<string, string>[] MappedFields =
         {
-    new KeyValuePair<string, string>("nulbc_customercasestatus", "nulbc_customerstatus"),
-    new KeyValuePair<string, string>("nulbc_statuscase", "nulbc_statuscase"),
-    new KeyValuePair<string, string>("nulbc_customersearch", "nulbc_contact"),
-    new KeyValuePair<string, string>("nulbc_uprn", "nulbc_property"),
-    new KeyValuePair<string, string>("nulbc_statusfilter", "nulbc_status"),
-};
+            new KeyValuePair<string, string>("nulbc_customercasestatus", "nulbc_customerstatus"),
+            new KeyValuePair<string, string>("nulbc_statuscase", "nulbc_statuscase"),
+            new KeyValuePair<string, string>("nulbc_customersearch", "nulbc_contact"),
+            new KeyValuePair<string, string>("nulbc_uprn", "nulbc_property"),
+            new KeyValuePair<string, string>("nulbc_statusfilter", "nulbc_status"),
+        };
 
         // A form column and the case column it is copied to.
         private class FieldPair
@@ -116,7 +116,8 @@ namespace SS.MSDYN.LGIntelliware.Plugins
         // 2. Sync the status fields onto the form.
         // 3. Create and link a case if there isn't one yet.
         // 4. Copy standard fields, reference, subject name and final status onto the case.
-        // 5. Update the case only if something changed.
+        // 5. If the service request changed, re-derive the subject and service config on the case.
+        // 6. Update the case only if something changed.
         protected void Execute(LocalPluginContext localContext)
         {
             if (localContext == null)
@@ -163,7 +164,10 @@ namespace SS.MSDYN.LGIntelliware.Plugins
                     target.Id,
                     new ColumnSet(candidates.ServiceConfig.Concat(candidates.Case).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()));
 
-                var config = BuildConfig(target.LogicalName, candidates, candidateRecord, formMeta, primaryNameColumn, trace);
+                // True if any service config lookup is part of this save (the service request was changed on the form).
+                var serviceConfigInTarget = candidates.ServiceConfig.Any(c => target.Contains(c));
+
+                var config = BuildConfig(target.LogicalName, candidates, candidateRecord, target, formMeta, primaryNameColumn, trace);
                 var pairs = BuildFieldPairs(config);
 
                 SyncStatusCaseFields(service, context, target, formMeta, trace);
@@ -279,8 +283,15 @@ namespace SS.MSDYN.LGIntelliware.Plugins
                     incidentColumns.Add(IncidentCaseStatusFinalColumn);
                 }
 
+                // The case's own service configuration lookup (found from the case table's metadata).
+                var incidentServiceConfigColumn = FindIncidentServiceConfigColumn(incidentMeta, trace);
+                if (incidentServiceConfigColumn != null)
+                {
+                    incidentColumns.Add(incidentServiceConfigColumn);
+                }
+
                 var incident = service.Retrieve(caseRef.LogicalName, caseRef.Id,
-                    new ColumnSet(incidentColumns.Distinct().ToArray()));
+                    new ColumnSet(incidentColumns.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()));
 
                 var update = new Entity(caseRef.LogicalName, caseRef.Id);
                 foreach (var p in usable)
@@ -330,6 +341,13 @@ namespace SS.MSDYN.LGIntelliware.Plugins
                     trace.Trace("Changed: " + p.Form + " -> " + p.Incident);
                 }
 
+                // The service request was changed on the form: re-derive the subject and service config on the case.
+                // This runs after the field copy above so the new subject wins over any old ss_subjectid copied from the form.
+                if (serviceConfigInTarget)
+                {
+                    ApplyServiceConfigChange(service, incident, update, incidentMeta, incidentServiceConfigColumn, serviceConfigRef, trace);
+                }
+
                 if (!string.IsNullOrWhiteSpace(primaryNameColumn) &&
                     incidentMeta.TryGetValue(IncidentChildReferenceColumn, out var childMeta) &&
                     childMeta.IsValidForUpdate == true &&
@@ -361,7 +379,10 @@ namespace SS.MSDYN.LGIntelliware.Plugins
                     formNameMeta.IsValidForUpdate == true &&
                     (formNameMeta.AttributeType == AttributeTypeCode.String || formNameMeta.AttributeType == AttributeTypeCode.Memo))
                 {
-                    var subjectRef = incident.GetAttributeValue<EntityReference>(IncidentSubjectColumn);
+                    // Use the subject being set in this update if there is one, otherwise the case's current subject.
+                    var subjectRef = update.GetAttributeValue<EntityReference>(IncidentSubjectColumn)
+                        ?? incident.GetAttributeValue<EntityReference>(IncidentSubjectColumn);
+
                     if (subjectRef != null && subjectRef.Id != Guid.Empty)
                     {
                         var subjectRecord = service.Retrieve(subjectRef.LogicalName, subjectRef.Id, new ColumnSet(Subject.Title));
@@ -475,6 +496,102 @@ namespace SS.MSDYN.LGIntelliware.Plugins
             {
                 throw new InvalidPluginExecutionException("An exception occurred executing ServiceRequestHandler: " + ex + ".");
             }
+        }
+
+        // When the service request changes: looks up the new service configuration, finds its subject
+        // and puts the subject and the service configuration onto the case update.
+        private static void ApplyServiceConfigChange(
+            IOrganizationService service,
+            Entity incident,
+            Entity update,
+            Dictionary<string, AttributeMetadata> incidentMeta,
+            string incidentServiceConfigColumn,
+            EntityReference serviceConfigRef,
+            ITracingService trace)
+        {
+            trace.Trace("Service request changed - refreshing subject and service config on the case.");
+
+            // Subject from the new service configuration.
+            if (incidentMeta.TryGetValue(IncidentSubjectColumn, out var subjectMeta) && subjectMeta.IsValidForUpdate == true)
+            {
+                var newConfigs = DataverseHelper.RetrieveServiceConfiguration(
+                    service,
+                    ServiceConfiguration.TableName,
+                    serviceConfigRef.Id,
+                    new ColumnSet(ServiceConfiguration.Subject, ServiceConfiguration.Name));
+
+                var newConfig = newConfigs?.Entities?.FirstOrDefault();
+                var newTitle = newConfig?.GetAttributeValue<string>(ServiceConfiguration.Subject);
+
+                if (string.IsNullOrWhiteSpace(newTitle))
+                {
+                    trace.Trace("New service configuration has no subject - subject not changed.");
+                }
+                else
+                {
+                    var newSubjects = DataverseHelper.RetrieveSubject(service, Subject.TableName, newTitle, new ColumnSet(Subject.Title));
+                    var newSubject = newSubjects?.Entities?.FirstOrDefault();
+
+                    if (newSubject == null)
+                    {
+                        trace.Trace("No active subject found with title '" + newTitle + "' - subject not changed.");
+                    }
+                    else
+                    {
+                        var currentSubject = incident.GetAttributeValue<EntityReference>(IncidentSubjectColumn);
+                        if (currentSubject == null || currentSubject.Id != newSubject.Id)
+                        {
+                            update[IncidentSubjectColumn] = new EntityReference(Subject.TableName, newSubject.Id);
+                            trace.Trace("Changed: service config -> " + IncidentSubjectColumn);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                trace.Trace("'" + IncidentSubjectColumn + "' not changed: missing or not updatable.");
+            }
+
+            // Service configuration on the case itself.
+            if (incidentServiceConfigColumn != null)
+            {
+                var currentConfig = incident.GetAttributeValue<EntityReference>(incidentServiceConfigColumn);
+                if (currentConfig == null || currentConfig.Id != serviceConfigRef.Id)
+                {
+                    update[incidentServiceConfigColumn] = new EntityReference(ServiceConfiguration.TableName, serviceConfigRef.Id);
+                    trace.Trace("Changed: service config -> " + incidentServiceConfigColumn);
+                }
+            }
+        }
+
+        // Finds the updatable lookup on the case table that points at the service configuration table
+        // (null if there isn't exactly one).
+        private static string FindIncidentServiceConfigColumn(Dictionary<string, AttributeMetadata> incidentMeta, ITracingService trace)
+        {
+            var matches = incidentMeta.Values
+                .OfType<LookupAttributeMetadata>()
+                .Where(l => l.IsValidForUpdate == true &&
+                            l.Targets != null &&
+                            l.Targets.Contains(ServiceConfiguration.TableName, StringComparer.OrdinalIgnoreCase))
+                .Select(l => l.LogicalName)
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (matches.Count == 1)
+            {
+                return matches[0];
+            }
+
+            if (matches.Count == 0)
+            {
+                trace.Trace("No updatable lookup to the service configuration table found on the case table.");
+            }
+            else
+            {
+                trace.Trace("Several case lookups point at the service configuration table (" + string.Join(", ", matches) + ") - none updated.");
+            }
+
+            return null;
         }
 
         // When the status case changes on the form, copies its customer status and status filter onto the form.
@@ -639,24 +756,34 @@ namespace SS.MSDYN.LGIntelliware.Plugins
             return new ColumnCandidates { ServiceConfig = serviceConfig, Case = caseColumns };
         }
 
-        // Picks the filled-in service configuration and case lookups, then works out the rest of the settings.
+        // Picks the service configuration and case lookups, then works out the rest of the settings.
+        // A service config lookup changed in this save is preferred, so switching service request picks the new one.
         private static ServiceRequestConfig BuildConfig(
             string tableName,
             ColumnCandidates candidates,
             Entity candidateRecord,
+            Entity target,
             Dictionary<string, AttributeMetadata> formMeta,
             string primaryNameColumn,
             ITracingService trace)
         {
-            var serviceConfigColumn = PickPopulated(candidateRecord, candidates.ServiceConfig);
+            var serviceConfigColumn = PickPopulated(target, candidates.ServiceConfig);
             if (serviceConfigColumn != null)
             {
-                trace.Trace("Service config column with a value: " + serviceConfigColumn);
+                trace.Trace("Service config column changed in this save: " + serviceConfigColumn);
             }
             else
             {
-                serviceConfigColumn = candidates.ServiceConfig[0];
-                trace.Trace("No service config column has a value, defaulting to: " + serviceConfigColumn);
+                serviceConfigColumn = PickPopulated(candidateRecord, candidates.ServiceConfig);
+                if (serviceConfigColumn != null)
+                {
+                    trace.Trace("Service config column with a value: " + serviceConfigColumn);
+                }
+                else
+                {
+                    serviceConfigColumn = candidates.ServiceConfig[0];
+                    trace.Trace("No service config column has a value, defaulting to: " + serviceConfigColumn);
+                }
             }
 
             var caseColumn = PickPopulated(candidateRecord, candidates.Case);
