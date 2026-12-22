@@ -74,6 +74,8 @@ namespace SS.MSDYN.LGIntelliware.Plugins
             "nulbc_datecompleted",
         };
 
+        private const string QueueColumn = "nulbc_queue";
+
         // Form column -> differently named case column.
         private static readonly KeyValuePair<string, string>[] MappedFields =
         {
@@ -108,7 +110,66 @@ namespace SS.MSDYN.LGIntelliware.Plugins
         public void RegisterEvents()
         {
             RegisteredEvents.Add(new Tuple<int, string, string, Action<LocalPluginContext>>(
-                PluginExecutionPipelineStage.PostOperation.GetHashCode(), PluginExecutionMessageName.UPDATE, string.Empty, Execute));
+                PluginExecutionPipelineStage.PostOperation.GetHashCode(), PluginExecutionMessageName.UPDATE, string.Empty, Run));
+        }
+
+        // Sends service request updates to the queue sync, and form updates to Execute as before.
+        private void Run(LocalPluginContext localContext)
+        {
+            var context = localContext.PluginExecutionContext;
+
+            if (!string.Equals(context.PrimaryEntityName, Case.TableName, StringComparison.OrdinalIgnoreCase))
+            {
+                Execute(localContext);
+                return;
+            }
+
+            if (context.Depth > 2 || IsLinkingUpdate(context))
+            {
+                return;
+            }
+
+            SyncQueueToForm(localContext.OrganizationService, context, localContext.TracingService);
+        }
+
+        // Copies a changed queue from the service request to its linked form record.
+        private static void SyncQueueToForm(IOrganizationService service, IPluginExecutionContext context, ITracingService trace)
+        {
+            const string queueColumn = "nulbc_queue";
+
+            if (!(context.InputParameters[ContextInputParameters.TARGET] is Entity target) || !target.Contains(queueColumn))
+            {
+                return;
+            }
+
+            var incident = service.Retrieve(target.LogicalName, target.Id, new ColumnSet(IncidentServiceRequestColumn));
+            var formRef = incident.GetAttributeValue<EntityReference>(IncidentServiceRequestColumn);
+            if (formRef == null)
+            {
+                trace.Trace("Queue sync skipped: no form record is linked.");
+                return;
+            }
+
+            var formMeta = GetAttributes(service, formRef.LogicalName);
+            if (!formMeta.TryGetValue(queueColumn, out var queueMeta) || queueMeta.IsValidForUpdate != true)
+            {
+                trace.Trace("Queue sync skipped: " + formRef.LogicalName + " has no updatable queue column.");
+                return;
+            }
+
+            var form = service.Retrieve(formRef.LogicalName, formRef.Id, new ColumnSet(queueColumn));
+            var current = form.Contains(queueColumn) ? form[queueColumn] : null;
+            if (ValuesEqual(target[queueColumn], current))
+            {
+                return;
+            }
+
+            var update = new Entity(formRef.LogicalName, formRef.Id);
+            update[queueColumn] = target[queueColumn];
+
+            context.SharedVariables[LinkingFlag] = true;
+            service.Update(update);
+            trace.Trace("Queue copied to " + formRef.LogicalName + ".");
         }
 
         // Main entry point (Update of a form record):
